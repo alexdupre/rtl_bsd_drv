@@ -10264,10 +10264,13 @@ re_get_eth_type(struct mbuf *mb)
         eh = mtod(mb, struct ether_vlan_header *);
         if (mb->m_len < ETHER_HDR_LEN)
                 return (0);
-        if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN))
+        if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
+                if (mb->m_len < ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN)
+                        return (0);
                 eth_type = ntohs(eh->evl_proto);
-        else
+        } else {
                 eth_type = ntohs(eh->evl_encap_proto);
+        }
         return (eth_type);
 }
 
@@ -10285,8 +10288,10 @@ re_tso_quirk(struct mbuf *mb)
         if (mb->m_len < ETHER_HDR_LEN)
                 return;
         if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
-                eth_type = ntohs(eh->evl_proto);
                 eth_hdr_len = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+                if (mb->m_len < eth_hdr_len)
+                        return;
+                eth_type = ntohs(eh->evl_proto);
         } else {
                 eth_type = ntohs(eh->evl_encap_proto);
                 eth_hdr_len = ETHER_HDR_LEN;
@@ -10296,6 +10301,9 @@ re_tso_quirk(struct mbuf *mb)
 
         switch (eth_type) {
         case ETHERTYPE_IPV6:
+                if (mb->m_len < eth_hdr_len + sizeof(struct ip6_hdr) +
+                    sizeof(struct tcphdr))
+                        return;
                 ip6 = (struct ip6_hdr *)(mb->m_data + eth_hdr_len);
                 if (ip6->ip6_nxt != IPPROTO_TCP)
                         break;
@@ -10323,8 +10331,10 @@ re_get_l4hdr_offset(struct mbuf *mb)
         if (mb->m_len < ETHER_HDR_LEN)
                 return (0);
         if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
-                eth_type = ntohs(eh->evl_proto);
                 eth_hdr_len = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+                if (mb->m_len < eth_hdr_len)
+                        return (0);
+                eth_type = ntohs(eh->evl_proto);
         } else {
                 eth_type = ntohs(eh->evl_encap_proto);
                 eth_hdr_len = ETHER_HDR_LEN;
@@ -10339,6 +10349,8 @@ re_get_l4hdr_offset(struct mbuf *mb)
                 if (ip->ip_p != IPPROTO_TCP && ip->ip_p != IPPROTO_UDP)
                         return (0);
                 ip_hlen = ip->ip_hl << 2;
+                if (ip_hlen < (int)sizeof(*ip))
+                        return (0);
                 eth_hdr_len += ip_hlen;
                 break;
         case ETHERTYPE_IPV6:
@@ -10362,6 +10374,173 @@ re_get_l4hdr_offset(struct mbuf *mb)
         return (0);
         */
         return (eth_hdr_len);
+}
+
+static int
+re_tx_prepare_offload(struct re_softc *sc, struct ifnet *ifp,
+                      struct mbuf **mp, uint32_t *opts1p, uint32_t *opts2p)
+{
+        struct mbuf *m = *mp;
+        uint32_t csum_flags;
+        uint32_t opts1 = 0, opts2 = 0;
+        uint16_t eth_type = 0;
+        int eth_hdr_len = ETHER_HDR_LEN;
+        int l4hoffset = 0;
+
+        csum_flags = m->m_pkthdr.csum_flags & ifp->if_hwassist;
+
+        if ((csum_flags & (CSUM_TSO | RE_CSUM_FEATURES)) != 0) {
+                struct ether_vlan_header *eh;
+
+                if (m->m_len < ETHER_HDR_LEN) {
+                        m = m_pullup(m, ETHER_HDR_LEN);
+                        if (m == NULL) {
+                                *mp = NULL;
+                                return (ENOBUFS);
+                        }
+                        *mp = m;
+                }
+                eh = mtod(m, struct ether_vlan_header *);
+                if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
+                        eth_hdr_len = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+                        if (m->m_len < eth_hdr_len) {
+                                m = m_pullup(m, eth_hdr_len);
+                                if (m == NULL) {
+                                        *mp = NULL;
+                                        return (ENOBUFS);
+                                }
+                                *mp = m;
+                                eh = mtod(m, struct ether_vlan_header *);
+                        }
+                        eth_type = ntohs(eh->evl_proto);
+                } else {
+                        eth_type = ntohs(eh->evl_encap_proto);
+                }
+        }
+
+        /* Hardware TSO */
+        if (((eth_type == ETHERTYPE_IP && (csum_flags & CSUM_IP_TSO) != 0) ||
+             (eth_type == ETHERTYPE_IPV6 && (csum_flags & CSUM_IP6_TSO) != 0)) &&
+            m->m_pkthdr.tso_segsz != 0) {
+                if ((sc->re_if_flags & RL_FLAG_DESCV2) == 0) {
+                        if (eth_type == ETHERTYPE_IP) {
+                                opts2 |= RL_TDESC_CMD_LGSEND |
+                                    ((uint32_t)m->m_pkthdr.tso_segsz <<
+                                     RL_TDESC_CMD_MSSVAL_SHIFT);
+                        }
+                } else {
+                        int need;
+
+                        if (eth_type == ETHERTYPE_IP)
+                                need = eth_hdr_len + sizeof(struct ip);
+                        else
+                                need = eth_hdr_len + sizeof(struct ip6_hdr) +
+                                    sizeof(struct tcphdr);
+
+                        if (m->m_pkthdr.len >= need) {
+                                if (m->m_len < need) {
+                                        m = m_pullup(m, need);
+                                        if (m == NULL) {
+                                                *mp = NULL;
+                                                return (ENOBUFS);
+                                        }
+                                        *mp = m;
+                                }
+                                l4hoffset = re_get_l4hdr_offset(m);
+                        }
+
+                        /*
+                         * Never program GTSENDV4/V6 with an invalid TCPHO
+                         * (e.g., IPv6 extension/fragment headers): the
+                         * RTL8168G/H TX engine wedges on a zero TCPHO.
+                         */
+                        if (l4hoffset > 0 && l4hoffset <= 127) {
+                                if (eth_type == ETHERTYPE_IPV6) {
+                                        if (!M_WRITABLE(m)) {
+                                                m = m_dup(m, M_NOWAIT);
+                                                if (m == NULL) {
+                                                        m_freem(*mp);
+                                                        *mp = NULL;
+                                                        return (ENOBUFS);
+                                                }
+                                                m_freem(*mp);
+                                                *mp = m;
+                                                if (m->m_len < need) {
+                                                        m = m_pullup(m, need);
+                                                        if (m == NULL) {
+                                                                *mp = NULL;
+                                                                return (ENOBUFS);
+                                                        }
+                                                        *mp = m;
+                                                }
+                                        }
+                                        re_tso_quirk(m);
+                                        opts1 |= RL_TDESC_CMD_GTSENDV6;
+                                } else {
+                                        opts1 |= RL_TDESC_CMD_GTSENDV4;
+                                }
+                                opts1 |= ((uint32_t)l4hoffset <<
+                                    RL_TDESC_CMD_GTSEND_TCPHO_SHIFT);
+                                opts2 |= ((uint32_t)m->m_pkthdr.tso_segsz <<
+                                    RL_TDESC_CMD_MSSVALV2_SHIFT);
+                        }
+                }
+                goto process_vlan;
+        }
+
+        /* Hardware checksum */
+        if ((csum_flags & RE_CSUM_FEATURES) != 0) {
+                if ((sc->re_if_flags & RL_FLAG_DESCV2) == 0) {
+                        if (eth_type == ETHERTYPE_IP) {
+                                opts1 |= RL_IPV4CS1;
+                                if (csum_flags & CSUM_TCP)
+                                        opts1 |= RL_TCPCS1;
+                                if (csum_flags & CSUM_UDP)
+                                        opts1 |= RL_UDPCS1;
+                        }
+                } else {
+                        if (eth_type == ETHERTYPE_IP &&
+                            (csum_flags & RE_CSUM_FEATURES_IPV4) != 0) {
+                                opts2 |= RL_IPV4CS;
+                                if (csum_flags & CSUM_TCP)
+                                        opts2 |= RL_TCPCS;
+                                else if (csum_flags & CSUM_UDP)
+                                        opts2 |= RL_UDPCS;
+                        } else if (eth_type == ETHERTYPE_IPV6 &&
+                                   (csum_flags & RE_CSUM_FEATURES_IPV6) != 0) {
+                                int need = eth_hdr_len + sizeof(struct ip6_hdr);
+
+                                if (m->m_pkthdr.len >= need) {
+                                        if (m->m_len < need) {
+                                                m = m_pullup(m, need);
+                                                if (m == NULL) {
+                                                        *mp = NULL;
+                                                        return (ENOBUFS);
+                                                }
+                                                *mp = m;
+                                        }
+                                        l4hoffset = re_get_l4hdr_offset(m);
+                                }
+                                if (l4hoffset > 0 && l4hoffset <= 1023) {
+                                        opts2 |= RL_CS_V6F |
+                                            ((uint32_t)l4hoffset <<
+                                             RL_TDESC_CMD_CSUM_TCPHO_SHIFT);
+                                        if (csum_flags & CSUM_TCP_IPV6)
+                                                opts2 |= RL_TCPCS;
+                                        else if (csum_flags & CSUM_UDP_IPV6)
+                                                opts2 |= RL_UDPCS;
+                                }
+                        }
+                }
+        }
+
+process_vlan:
+        if (m->m_flags & M_VLANTAG)
+                opts2 |= bswap16(m->m_pkthdr.ether_vtag) | RL_TDESC_VLANCTL_TAG;
+
+        *opts1p = opts1;
+        *opts2p = opts2;
+        return (0);
 }
 
 static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
@@ -10415,6 +10594,13 @@ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
                                 ifp->if_drv_flags |= IFF_DRV_OACTIVE;
                                 break;
                         }
+                }
+
+                if (re_tx_prepare_offload(sc, ifp, &m_head, &opts1, &opts2) != 0) {
+                        if (m_head != NULL)
+                                m_freem(m_head);
+                        m_head = NULL;
+                        break;
                 }
 
                 error = bus_dmamap_load_mbuf_sg(sc->re_desc.re_tx_mtag[qid], sc->re_desc.re_tx_dmamap[qid][entry],
@@ -10473,67 +10659,6 @@ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
 #endif
                 }
 
-                opts1 = opts2 = 0;
-                //hw tso
-                if ((m_head->m_pkthdr.csum_flags & CSUM_TSO) != 0) {
-                        if ((sc->re_if_flags & RL_FLAG_DESCV2) == 0) {
-                                opts2 |= RL_TDESC_CMD_LGSEND |
-                                         ((uint32_t)m_head->m_pkthdr.tso_segsz <<
-                                          RL_TDESC_CMD_MSSVAL_SHIFT);
-                        } else {
-                                /*
-                                 * RTL8168C/RTL816CP/RTL8111C/RTL8111CP
-                                 */
-                                const uint16_t l4hoffset =
-                                        re_get_l4hdr_offset(m_head);
-
-                                re_tso_quirk(m_head);
-
-                                if (re_get_eth_type(m_head) == ETHERTYPE_IPV6)
-                                        opts1 |= RL_TDESC_CMD_GTSENDV6;
-                                else
-                                        opts1 |= RL_TDESC_CMD_GTSENDV4;
-                                opts1 |= (l4hoffset << RL_TDESC_CMD_GTSEND_TCPHO_SHIFT);
-                                opts2 |= ((uint32_t)m_head->m_pkthdr.tso_segsz <<
-                                          RL_TDESC_CMD_MSSVALV2_SHIFT);
-                        }
-                        goto process_vlan;
-                }
-                //hw checksum
-                if ((m_head->m_pkthdr.csum_flags & RE_CSUM_FEATURES) != 0) {
-                        if ((sc->re_if_flags & RL_FLAG_DESCV2) == 0) {
-                                opts1 |= RL_IPV4CS1;
-                                if (m_head->m_pkthdr.csum_flags & CSUM_TCP)
-                                        opts1 |= RL_TCPCS1;
-                                if (m_head->m_pkthdr.csum_flags & CSUM_UDP)
-                                        opts1 |= RL_UDPCS1;
-                        } else {
-                                /*
-                                 * RTL8168C/RTL816CP/RTL8111C/RTL8111CP
-                                 */
-                                if (re_get_eth_type(m_head) == ETHERTYPE_IP)
-                                        opts2 |= RL_IPV4CS;
-                                if (m_head->m_pkthdr.csum_flags &
-                                    (CSUM_TCP | CSUM_TCP_IPV6))
-                                        opts2 |= RL_TCPCS;
-                                else if (m_head->m_pkthdr.csum_flags &
-                                         (CSUM_UDP | CSUM_UDP_IPV6))
-                                        opts2 |= RL_UDPCS;
-                                if (m_head->m_pkthdr.csum_flags &
-                                    (CSUM_TCP_IPV6 | CSUM_UDP_IPV6)) {
-                                        const uint16_t l4hoffset =
-                                                re_get_l4hdr_offset(m_head);
-
-                                        opts2 |= RL_CS_V6F |
-                                                 (l4hoffset << RL_TDESC_CMD_CSUM_TCPHO_SHIFT);
-                                }
-                        }
-                        goto process_vlan;
-                }
-process_vlan:
-                //vlan
-                if (m_head->m_flags & M_VLANTAG)
-                        opts2 |= bswap16(m_head->m_pkthdr.ether_vtag) | RL_TDESC_VLANCTL_TAG;
 #ifdef _DEBUG_
                 printf("PktLen=%d \n", m_head->m_pkthdr.len);
 #endif
