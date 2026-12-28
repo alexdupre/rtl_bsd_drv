@@ -830,6 +830,7 @@ union TxDesc {
 #define RL_RX_QUEUE_NUM (1)
 
 struct re_descriptor {
+        u_int32_t		rx_generation;
         u_int32_t		rx_cur_index[RL_RX_QUEUE_NUM];
         union RxDesc 		*rx_desc[RL_RX_QUEUE_NUM];	/* 8 bits alignment */
         struct mbuf		*rx_buf[RL_RX_QUEUE_NUM][RE_RX_BUF_NUM];

@@ -30,6 +30,9 @@ It also fixes a number of crashes (kernel panics on device detach and
 on network cable insertion, races on MTU change, error handling on attach
 failure) and resource leaks not yet addressed in the official driver.
 
+This fork also fixes an RX stall that could occur when the interface was
+reinitialized while the driver was delivering packets to the network stack.
+
 Finally, some performance improvements have been applied: the interface send
 queue is sized to the TX descriptor ring instead of the 50-packet system
 default, the receive processing budget per interrupt has been increased, and

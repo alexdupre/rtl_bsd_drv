@@ -9724,6 +9724,7 @@ static int re_var_init(struct re_softc *sc)
         union RxDesc *rxptr;
         union TxDesc *txptr;
 
+        sc->re_desc.rx_generation++;
         for (int j = 0; j < RL_RX_QUEUE_NUM; j++) {
                 struct re_dma_map_arg re_dm_arg = {sc, j};
                 sc->re_desc.rx_cur_index[j] = 0;
@@ -11007,7 +11008,7 @@ static int _re_rxeof(struct re_softc *sc, u_int32_t qid)  	/* Receive Data OK/ER
         int maxpkt = RE_RX_BUDGET;
         u_int32_t entry;
         u_int32_t pkt_size;
-        u_int32_t rx_cur_index;
+        u_int32_t rx_cur_index, rx_generation;
         u_int32_t opts2,opts1,status;
         bool lro_able;
 
@@ -11019,6 +11020,7 @@ static int _re_rxeof(struct re_softc *sc, u_int32_t qid)  	/* Receive Data OK/ER
                         sc->re_desc.rx_desc_dmamap[qid],
                         BUS_DMASYNC_POSTREAD|BUS_DMASYNC_POSTWRITE);
 
+        rx_generation = sc->re_desc.rx_generation;
         rx_cur_index = sc->re_desc.rx_cur_index[qid];
         while (maxpkt > 0) {
                 entry = rx_cur_index % RE_RX_BUF_NUM;
@@ -11152,6 +11154,12 @@ static int _re_rxeof(struct re_softc *sc, u_int32_t qid)  	/* Receive Data OK/ER
 
                 RE_LOCK(sc);
 
+                /* A reinit while unlocked has already rearmed this descriptor. */
+                if (rx_generation != sc->re_desc.rx_generation) {
+                        maxpkt--;
+                        break;
+                }
+
                 /* Load the map for rx buffer. */
                 bus_dmamap_load(sc->re_desc.re_rx_mtag[qid],
                                 sc->re_desc.re_rx_dmamap[qid][entry],
@@ -11186,12 +11194,15 @@ drop_packet:
                 goto update_desc;
         }
 
-        if (sc->re_desc.rx_cur_index[qid] != rx_cur_index) {
+        if (maxpkt != RE_RX_BUDGET) {
                 if (ifp->if_capenable & IFCAP_LRO) {
                         RE_UNLOCK(sc);
                         re_drain_soft_lro(sc);
                         RE_LOCK(sc);
                 }
+                /* Either packet delivery or the LRO flush may have raced a reset. */
+                if (rx_generation != sc->re_desc.rx_generation)
+                        return (RE_RX_BUDGET - maxpkt);
                 sc->re_desc.rx_cur_index[qid] = rx_cur_index;
                 bus_dmamap_sync(sc->re_desc.rx_desc_tag[qid],
                                 sc->re_desc.rx_desc_dmamap[qid],
