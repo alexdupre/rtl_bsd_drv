@@ -10476,7 +10476,7 @@ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
 
                 opts1 = opts2 = 0;
                 //hw tso
-                if ((m_head->m_pkthdr.csum_flags & CSUM_TSO) != 0) {
+                if ((m_head->m_pkthdr.csum_flags & ifp->if_hwassist & CSUM_TSO) != 0) {
                         if ((sc->re_if_flags & RL_FLAG_DESCV2) == 0) {
                                 opts2 |= RL_TDESC_CMD_LGSEND |
                                          ((uint32_t)m_head->m_pkthdr.tso_segsz <<

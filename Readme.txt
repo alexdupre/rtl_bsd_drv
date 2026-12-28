@@ -22,6 +22,9 @@ processing interrupts. This patched driver creates a new task queue per device.
 The third issue is that the RTL8125A/B could hang the transmitter due to
 wrong padding when sending IPv6 packets or small UDP packets (e.g. DNS or NTP).
 
+The driver ignores stale TSO requests when TSO is disabled, preventing TX
+watchdog stalls on software-fragmented IPv6 traffic on bridge members.
+
 This fork also adds the `hw.re.flow_control` tunable to control the 802.3x flow
 control advertisement (enabled by default): setting it to 0 stops 802.3x flow
 negotiating, honoring and sending pause frames.
